@@ -94,6 +94,7 @@
   #include <signal.h>
 #endif
 #include <string.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <openssl/ec.h>
@@ -1609,6 +1610,575 @@ char *cipherRemove(char *str, const char *sub) {
     return str;
 }
 
+static int cipherNameContains(const char *name, const char *needle)
+{
+  size_t name_len;
+  size_t needle_len;
+  size_t i;
+
+  if ((name == NULL) || (needle == NULL))
+    return false;
+
+  name_len = strlen(name);
+  needle_len = strlen(needle);
+  if (needle_len == 0 || needle_len > name_len)
+    return false;
+
+  for (i = 0; i <= name_len - needle_len; i++)
+  {
+    size_t j;
+    for (j = 0; j < needle_len; j++)
+    {
+      char a = name[i + j];
+      char b = needle[j];
+      if ((a >= 'a') && (a <= 'z'))
+        a = (char)(a - ('a' - 'A'));
+      if ((b >= 'a') && (b <= 'z'))
+        b = (char)(b - ('a' - 'A'));
+      if (a != b)
+        break;
+    }
+    if (j == needle_len)
+      return true;
+  }
+
+  return false;
+}
+
+static int cipherNameStartsWith(const char *name, const char *prefix)
+{
+  size_t prefix_len;
+
+  if ((name == NULL) || (prefix == NULL))
+    return false;
+
+  prefix_len = strlen(prefix);
+  return (strlen(name) >= prefix_len) && (strncmp(name, prefix, prefix_len) == 0);
+}
+
+static int cipherBitScore(int bits)
+{
+  if (bits <= 128)
+    return 0;
+  if (bits <= 192)
+    return 2;
+  if (bits <= 256)
+    return 3;
+  return 4;
+}
+
+static int cipherIsTLS13(const char *name, const char *sslversion)
+{
+  return (strcmp(sslversion, "TLSv1.3") == 0) ||
+         cipherNameStartsWith(name, "TLS_AES_") ||
+         cipherNameStartsWith(name, "TLS_CHACHA20_") ||
+         cipherNameStartsWith(name, "TLS_CCM_") ||
+         cipherNameStartsWith(name, "TLS_SM4_");
+}
+
+static int cipherHasAEAD(const char *name)
+{
+  return cipherNameContains(name, "GCM") ||
+         cipherNameContains(name, "CHACHA20") ||
+         cipherNameContains(name, "POLY1305") ||
+         cipherNameContains(name, "_CCM_") ||
+         cipherNameContains(name, "CCM-");
+}
+
+static void getCipherKeyExchangeDetails(SSL *ssl, char *group, size_t group_size, int *group_bits)
+{
+  group[0] = '\0';
+  *group_bits = 0;
+
+#ifndef LIBRESSL_VERSION_NUMBER
+  if (ssl != NULL)
+  {
+    EVP_PKEY *key = NULL;
+    if (SSL_get_server_tmp_key(ssl, &key))
+    {
+      *group_bits = EVP_PKEY_bits(key);
+      if (EVP_PKEY_id(key) == EVP_PKEY_DH)
+        snprintf(group, group_size, "DHE");
+      else if (EVP_PKEY_id(key) == EVP_PKEY_EC)
+      {
+        const EC_GROUP *ec_group = NULL;
+        EC_KEY *ec = EVP_PKEY_get1_EC_KEY(key);
+        if (ec != NULL)
+          ec_group = EC_KEY_get0_group(ec);
+        if (ec_group != NULL)
+        {
+          int nid = EC_GROUP_get_curve_name(ec_group);
+          const char *curve = EC_curve_nid2nist(nid);
+          if (curve == NULL)
+            curve = OBJ_nid2sn(nid);
+          if (curve != NULL)
+            snprintf(group, group_size, "%s", curve);
+        }
+        EC_KEY_free(ec);
+      }
+      else if (EVP_PKEY_id(key) == EVP_PKEY_X25519)
+        snprintf(group, group_size, "X25519");
+      else if (EVP_PKEY_id(key) == EVP_PKEY_X448)
+        snprintf(group, group_size, "X448");
+      EVP_PKEY_free(key);
+    }
+    else if (SSL_version(ssl) == TLS1_3_VERSION)
+    {
+      const char *group_name = SSL_group_to_name(ssl, SSL_get_negotiated_group(ssl));
+      if (group_name != NULL)
+        snprintf(group, group_size, "%s", group_name);
+    }
+  }
+#endif
+}
+
+static void classifyCipher(struct cipherObservation *observation)
+{
+  const char *name = observation->name;
+  const char *version = observation->sslversion;
+  int tls13 = cipherIsTLS13(name, version);
+  int aead = cipherHasAEAD(name);
+  int ecdhe;
+  int dhe;
+  int score;
+
+  observation->recommended = false;
+  observation->recommendationScore = 10000;
+  observation->reason[0] = '\0';
+
+  if (cipherNameContains(name, "NULL"))
+  {
+    snprintf(observation->reason, sizeof(observation->reason),
+             "No encryption: NULL ciphers provide no confidentiality.");
+    return;
+  }
+  if (cipherNameContains(name, "ADH") || cipherNameContains(name, "AECDH") ||
+      cipherNameContains(name, "_anon_") || cipherNameContains(name, "ANON"))
+  {
+    snprintf(observation->reason, sizeof(observation->reason),
+             "No authentication: anonymous key exchange permits active man-in-the-middle attacks.");
+    return;
+  }
+  if (cipherNameContains(name, "EXP"))
+  {
+    snprintf(observation->reason, sizeof(observation->reason),
+             "Export-grade cryptography uses deliberately tiny keys and is breakable.");
+    return;
+  }
+  if (cipherNameContains(name, "RC4") || cipherNameContains(name, "RC2"))
+  {
+    snprintf(observation->reason, sizeof(observation->reason),
+             "RC4/RC2 has practical keystream biases; use GCM or ChaCha20-Poly1305 instead.");
+    return;
+  }
+  if (cipherNameContains(name, "MD5"))
+  {
+    snprintf(observation->reason, sizeof(observation->reason),
+             "MD5 is collision-broken and is not suitable for TLS authentication.");
+    return;
+  }
+  if (cipherNameContains(name, "3DES") || cipherNameContains(name, "DES-CBC3") ||
+      cipherNameContains(name, "DES_EDE3"))
+  {
+    snprintf(observation->reason, sizeof(observation->reason),
+             "3DES has only 112-bit effective security and is exposed to Sweet32-style attacks.");
+    return;
+  }
+  if (cipherNameContains(name, "DES"))
+  {
+    snprintf(observation->reason, sizeof(observation->reason),
+             "Single-DES has a 56-bit key and is trivially breakable.");
+    return;
+  }
+  if (cipherNameContains(name, "CCM8") || cipherNameContains(name, "CCM_8"))
+  {
+    snprintf(observation->reason, sizeof(observation->reason),
+             "CCM with an 8-byte authentication tag provides only 64-bit authentication strength.");
+    return;
+  }
+  if (cipherNameContains(name, "IDEA") || cipherNameContains(name, "SEED") ||
+      cipherNameContains(name, "CAMELLIA") || cipherNameContains(name, "SM4") ||
+      cipherNameContains(name, "GOST") || cipherNameContains(name, "ARIA"))
+  {
+    snprintf(observation->reason, sizeof(observation->reason),
+             "Legacy or niche cipher family; prefer AES-GCM or ChaCha20-Poly1305 for reviewed security and hardware performance.");
+    return;
+  }
+  if (cipherNameContains(name, "SRP") || cipherNameContains(name, "KRB5"))
+  {
+    snprintf(observation->reason, sizeof(observation->reason),
+             "Niche key exchange with poor interoperability and limited hardware acceleration; prefer ECDHE with AEAD.");
+    return;
+  }
+
+  if (tls13)
+  {
+    if (cipherNameContains(name, "AES_128_GCM"))
+    {
+      observation->recommended = true;
+      observation->recommendationScore = 10;
+      snprintf(observation->reason, sizeof(observation->reason),
+               "TLS 1.3 provides forward secrecy; AES-128-GCM is AEAD and has the best hardware-accelerated performance.");
+    }
+    else if (cipherNameContains(name, "CHACHA20"))
+    {
+      observation->recommended = true;
+      observation->recommendationScore = 11;
+      snprintf(observation->reason, sizeof(observation->reason),
+               "TLS 1.3 provides forward secrecy; ChaCha20-Poly1305 is AEAD and performs well without AES hardware acceleration.");
+    }
+    else if (cipherNameContains(name, "AES_256_GCM"))
+    {
+      observation->recommended = true;
+      observation->recommendationScore = 13;
+      snprintf(observation->reason, sizeof(observation->reason),
+               "TLS 1.3 provides forward secrecy; AES-256-GCM is AEAD, with slightly higher cost than AES-128-GCM.");
+    }
+    else if (cipherNameContains(name, "CCM"))
+    {
+      observation->recommended = true;
+      observation->recommendationScore = 15;
+      snprintf(observation->reason, sizeof(observation->reason),
+               "TLS 1.3 provides forward secrecy and CCM is AEAD, but it is less widely deployed than AES-GCM.");
+    }
+    else
+    {
+      observation->recommended = aead;
+      observation->recommendationScore = aead ? 20 : 10000;
+      if (aead)
+        snprintf(observation->reason, sizeof(observation->reason),
+                 "TLS 1.3 provides forward secrecy and the suite uses AEAD; prefer AES-GCM or ChaCha20-Poly1305 by default.");
+      else
+        snprintf(observation->reason, sizeof(observation->reason),
+                 "No AEAD: TLS 1.3 non-AEAD suites do not provide modern authenticated encryption.");
+    }
+    return;
+  }
+
+  ecdhe = cipherNameContains(name, "ECDHE");
+  dhe = !ecdhe && (cipherNameContains(name, "DHE_") || cipherNameContains(name, "DHE-"));
+
+  if (!ecdhe && !dhe)
+  {
+    snprintf(observation->reason, sizeof(observation->reason),
+             "No forward secrecy: static key exchange or pre-shared keys let recorded traffic be decrypted if the long-term secret is compromised.");
+    return;
+  }
+  if (!aead)
+  {
+    snprintf(observation->reason, sizeof(observation->reason),
+             "No AEAD: CBC/non-AEAD modes have padding-oracle exposure and higher performance cost than GCM or ChaCha20-Poly1305.");
+    return;
+  }
+  if (dhe && (observation->groupBits > 0) && (observation->groupBits < 2048))
+  {
+    snprintf(observation->reason, sizeof(observation->reason),
+             "DHE group is only %d bits; forward secrecy is weakened below the 2048-bit minimum.",
+             observation->groupBits);
+    return;
+  }
+
+  score = ecdhe ? 100 : 200;
+  if (cipherNameContains(name, "GCM"))
+    score += cipherBitScore(observation->bits);
+  else if (cipherNameContains(name, "CHACHA20") || cipherNameContains(name, "POLY1305"))
+    score += 1;
+  else
+    score += 5 + cipherBitScore(observation->bits);
+
+  observation->recommended = true;
+  observation->recommendationScore = score;
+  if (ecdhe)
+    snprintf(observation->reason, sizeof(observation->reason),
+             "ECDHE provides forward secrecy and AEAD avoids CBC risks; 128-bit AES-GCM is the fastest common choice, with ChaCha20-Poly1305 for systems without AES acceleration.");
+  else
+    snprintf(observation->reason, sizeof(observation->reason),
+             "DHE provides forward secrecy and AEAD, but is slower than ECDHE; use it as a fallback with a group of at least 2048 bits.");
+}
+
+void clearCipherObservations(struct sslCheckOptions *options)
+{
+  struct cipherObservation *observation = options->cipherObservations;
+  while (observation != NULL)
+  {
+    struct cipherObservation *next = observation->next;
+    free(observation);
+    observation = next;
+  }
+  options->cipherObservations = NULL;
+}
+
+void addCipherObservation(struct sslCheckOptions *options, const char *cleanSslMethod,
+                          uint32_t cipherid, const char *ciphername, int cipherbits,
+                          int preferred, SSL *ssl)
+{
+  struct cipherObservation *observation;
+  struct cipherObservation *cursor;
+  int server_order = 0;
+
+  if (!options->showCipherRecommendations || (ciphername == NULL))
+    return;
+
+  for (cursor = options->cipherObservations; cursor != NULL; cursor = cursor->next)
+  {
+    if ((strcmp(cursor->sslversion, cleanSslMethod) == 0) &&
+        (strcmp(cursor->name, ciphername) == 0))
+      return;
+    if (strcmp(cursor->sslversion, cleanSslMethod) == 0)
+      server_order++;
+  }
+
+  observation = calloc(1, sizeof(struct cipherObservation));
+  if (observation == NULL)
+  {
+    printf_error("Could not allocate cipher recommendation data.");
+    return;
+  }
+
+  snprintf(observation->name, sizeof(observation->name), "%s", ciphername);
+  snprintf(observation->sslversion, sizeof(observation->sslversion), "%s", cleanSslMethod);
+  observation->id = cipherid;
+  observation->bits = cipherbits;
+  observation->serverOrder = server_order + 1;
+  observation->preferred = preferred;
+  getCipherKeyExchangeDetails(ssl, observation->group, sizeof(observation->group),
+                              &observation->groupBits);
+  classifyCipher(observation);
+
+  if (options->cipherObservations == NULL)
+    options->cipherObservations = observation;
+  else
+  {
+    cursor = options->cipherObservations;
+    while (cursor->next != NULL)
+      cursor = cursor->next;
+    cursor->next = observation;
+  }
+}
+
+static int compareCipherObservations(const void *left, const void *right)
+{
+  const struct cipherObservation *a = *(const struct cipherObservation * const *)left;
+  const struct cipherObservation *b = *(const struct cipherObservation * const *)right;
+
+  if (a->recommended != b->recommended)
+    return a->recommended ? -1 : 1;
+  if (a->recommendationScore != b->recommendationScore)
+    return a->recommendationScore < b->recommendationScore ? -1 : 1;
+  if (a->serverOrder != b->serverOrder)
+    return a->serverOrder < b->serverOrder ? -1 : 1;
+  return strcmp(a->name, b->name);
+}
+
+static int countCipherObservationsForVersion(struct sslCheckOptions *options, const char *version)
+{
+  struct cipherObservation *observation;
+  int count = 0;
+  for (observation = options->cipherObservations; observation != NULL; observation = observation->next)
+  {
+    if (strcmp(observation->sslversion, version) == 0)
+      count++;
+  }
+  return count;
+}
+
+static int getCipherRecommendationStats(struct sslCheckOptions *options, const char *version,
+                                        int *recommended, int *not_recommended,
+                                        int *server_first, int *policy_first,
+                                        const char **server_first_name,
+                                        const char **policy_first_name)
+{
+  struct cipherObservation *observation;
+  int reordered = false;
+  int policy_first_order = 0;
+
+  *recommended = 0;
+  *not_recommended = 0;
+  *server_first = -1;
+  *policy_first = -1;
+  *server_first_name = NULL;
+  *policy_first_name = NULL;
+
+  for (observation = options->cipherObservations; observation != NULL; observation = observation->next)
+  {
+    if (strcmp(observation->sslversion, version) != 0)
+      continue;
+    if (observation->recommended)
+    {
+      (*recommended)++;
+      if ((*server_first == -1) || (observation->serverOrder < *server_first))
+      {
+        *server_first = observation->serverOrder;
+        *server_first_name = observation->name;
+      }
+      if ((*policy_first == -1) || (observation->recommendationScore < *policy_first) ||
+          ((observation->recommendationScore == *policy_first) &&
+           (observation->serverOrder < policy_first_order)))
+      {
+        *policy_first = observation->recommendationScore;
+        *policy_first_name = observation->name;
+        policy_first_order = observation->serverOrder;
+      }
+    }
+    else
+      (*not_recommended)++;
+  }
+
+  if ((*server_first_name != NULL) && (*policy_first_name != NULL))
+  {
+    struct cipherObservation *left;
+    for (left = options->cipherObservations; (left != NULL) && !reordered; left = left->next)
+    {
+      struct cipherObservation *right;
+      int left_policy_before = 0;
+      int left_server_before = 0;
+      if ((strcmp(left->sslversion, version) != 0) || !left->recommended)
+        continue;
+      for (right = options->cipherObservations; right != NULL; right = right->next)
+      {
+        if ((strcmp(right->sslversion, version) != 0) || !right->recommended ||
+            (left == right))
+          continue;
+        if ((right->recommendationScore < left->recommendationScore) ||
+            ((right->recommendationScore == left->recommendationScore) &&
+             (right->serverOrder < left->serverOrder)))
+          left_policy_before++;
+        if (right->serverOrder < left->serverOrder)
+          left_server_before++;
+      }
+      if (left_policy_before != left_server_before)
+        reordered = true;
+    }
+  }
+
+  return reordered;
+}
+
+void outputCipherRecommendations(struct sslCheckOptions *options)
+{
+  static const char *versions[] = {"TLSv1.3", "TLSv1.2", "TLSv1.1", "TLSv1.0"};
+  struct cipherObservation *observation;
+  int total_recommended = 0;
+  int total_not_recommended = 0;
+  size_t version_index;
+
+  if (!options->showCipherRecommendations || (options->cipherObservations == NULL))
+    return;
+
+  printf("\n  %sCipher Suite Recommendations:%s\n", COL_BLUE, RESET);
+  printf("Basis: prefer forward secrecy (ECDHE before DHE), then AEAD (GCM/ChaCha20-Poly1305),\n");
+  printf("       then hardware-friendly 128-bit AES before larger or niche ciphers.\n");
+  printf_xml("  <cipher-recommendations policy=\"forward-secrecy,aead,performance\">\n");
+  printf_xml("    <basis>Prefer forward secrecy (ECDHE before DHE), then AEAD (GCM/ChaCha20-Poly1305), then hardware-friendly 128-bit AES before larger or niche ciphers.</basis>\n");
+
+  for (version_index = 0; version_index < sizeof(versions) / sizeof(versions[0]); version_index++)
+  {
+    const char *version = versions[version_index];
+    int count = countCipherObservationsForVersion(options, version);
+    struct cipherObservation **sorted;
+    int recommended = 0;
+    int not_recommended = 0;
+    int server_first = -1;
+    int policy_first = -1;
+    const char *server_first_name = NULL;
+    const char *policy_first_name = NULL;
+    int reordered;
+    int i;
+    int index = 0;
+    int priority = 0;
+
+    if (count == 0)
+      continue;
+
+    sorted = calloc((size_t)count, sizeof(struct cipherObservation *));
+    if (sorted == NULL)
+    {
+      printf_error("Could not allocate cipher recommendation report.");
+      return;
+    }
+    for (observation = options->cipherObservations; observation != NULL; observation = observation->next)
+    {
+      if (strcmp(observation->sslversion, version) == 0)
+        sorted[index++] = observation;
+    }
+    qsort(sorted, (size_t)count, sizeof(struct cipherObservation *), compareCipherObservations);
+
+    reordered = getCipherRecommendationStats(options, version, &recommended, &not_recommended,
+                                            &server_first, &policy_first,
+                                            &server_first_name, &policy_first_name);
+    total_recommended += recommended;
+    total_not_recommended += not_recommended;
+
+    printf("\n  %s%s%s\n", COL_BLUE, version, RESET);
+    printf_xml("    <protocol version=\"%s\">\n", version);
+    printf("  Recommended priority (keep, best first):\n");
+    for (i = 0; i < count; i++)
+    {
+      observation = sorted[i];
+      if (!observation->recommended)
+        continue;
+      priority++;
+      printf("    %2d. %sKEEP%s    %-45s server order %d; Reason: %s\n",
+             priority, COL_GREEN, RESET, observation->name,
+             observation->serverOrder, observation->reason);
+      printf_xml("      <suite cipher=\"%s\" id=\"0x%04X\" verdict=\"recommended\" action=\"keep\" priority=\"%d\" server-order=\"%d\" server-preferred=\"%d\" reason=\"%s\"/>\n",
+                 observation->name, observation->id, priority, observation->serverOrder,
+                 observation->preferred, observation->reason);
+    }
+    if (recommended == 0)
+      printf("    (none)\n");
+
+    if (not_recommended > 0)
+    {
+      printf("  Not recommended (remove):\n");
+      for (i = 0; i < count; i++)
+      {
+        observation = sorted[i];
+        if (observation->recommended)
+          continue;
+        printf("    --. %sREMOVE%s  %-45s server order %d; Reason: %s\n",
+               COL_RED, RESET, observation->name,
+               observation->serverOrder, observation->reason);
+        printf_xml("      <suite cipher=\"%s\" id=\"0x%04X\" verdict=\"not-recommended\" action=\"remove\" server-order=\"%d\" server-preferred=\"%d\" reason=\"%s\"/>\n",
+                   observation->name, observation->id, observation->serverOrder,
+                   observation->preferred, observation->reason);
+      }
+    }
+
+    printf("  Diff: %d recommended, %d not recommended", recommended, not_recommended);
+    if (server_first_name != NULL)
+    {
+      printf(", server prefers %s", server_first_name);
+      if (reordered)
+      {
+        if (strcmp(server_first_name, policy_first_name) != 0)
+        {
+          printf("; recommended order starts with %s", policy_first_name);
+        }
+        else
+        {
+          printf("; full preference order differs from recommended priority");
+        }
+      }
+    }
+    printf(".\n");
+
+    printf_xml("      <diff recommended=\"%d\" not-recommended=\"%d\" reordered=\"%d\"",
+               recommended, not_recommended, reordered);
+    if (server_first_name != NULL)
+      printf_xml(" server-first=\"%s\" recommended-first=\"%s\"",
+                 server_first_name, policy_first_name);
+    printf_xml("/>\n");
+    printf_xml("    </protocol>\n");
+    free(sorted);
+  }
+
+  printf("\n  Summary: %d keep, %d remove.\n", total_recommended, total_not_recommended);
+  printf_xml("    <summary recommended=\"%d\" not-recommended=\"%d\"/>\n",
+             total_recommended, total_not_recommended);
+  printf_xml("  </cipher-recommendations>\n");
+}
+
 /* Outputs an accepted cipher to the console and XML file. */
 void outputCipher(struct sslCheckOptions *options, SSL *ssl, const char *cleanSslMethod, uint32_t cipherid, const char *ciphername, int cipherbits, int cipher_accepted, unsigned int milliseconds_elapsed) {
   char hexCipherId[8] = {0};
@@ -1779,6 +2349,13 @@ void outputCipher(struct sslCheckOptions *options, SSL *ssl, const char *cleanSs
   }
 
   printf_xml(" />\n");
+
+  if (cipher_accepted)
+  {
+    int preferred = strcmp(options->cipherstring, CIPHERSUITE_LIST_ALL) &&
+                    strcmp(options->cipherstring, TLSV13_CIPHERSUITES) ? false : true;
+    addCipherObservation(options, cleanSslMethod, cipherid, ciphername, cipherbits, preferred, ssl);
+  }
 }
 
 // Test a cipher...
@@ -3431,6 +4008,8 @@ int testHost(struct sslCheckOptions *options)
     // Variables...
     struct sslCipher *sslCipherPointer = NULL;
     int status = true;
+
+    clearCipherObservations(options);
     
     // XML Output...
     printf_xml(" <ssltest host=\"%s\" sniname=\"%s\" port=\"%d\">\n", options->host, options->sniname, options->port);
@@ -3641,6 +4220,12 @@ int testHost(struct sslCheckOptions *options)
         }
     }
 
+    if (options->showCipherRecommendations)
+    {
+        outputCipherRecommendations(options);
+        clearCipherObservations(options);
+    }
+
     // Enumerate key exchange groups.
     if (options->groups)
         testSupportedGroups(options);
@@ -3724,6 +4309,7 @@ int main(int argc, char *argv[])
     sslOptions.showClientCiphers = false;
     sslOptions.showCipherIds = false;
     sslOptions.showTimes = false;
+    sslOptions.showCipherRecommendations = false;
     sslOptions.ciphersuites = true;
     sslOptions.reneg = true;
     sslOptions.fallback = true;
@@ -3844,6 +4430,16 @@ int main(int argc, char *argv[])
         else if (strcmp("--show-times", argv[argLoop]) == 0)
         {
             options->showTimes = true;
+        }
+
+        // Show cipher suite recommendations and the difference against the
+        // server's observed preferences.
+        else if ((strcmp("--cipher-recommendations", argv[argLoop]) == 0) ||
+                 (strcmp("--show-cipher-recommendations", argv[argLoop]) == 0) ||
+                 (strcmp("--recommend-ciphers", argv[argLoop]) == 0) ||
+                 (strcmp("--cipher-diff", argv[argLoop]) == 0))
+        {
+            options->showCipherRecommendations = true;
         }
 
         // Show client auth trusted CAs
@@ -4209,6 +4805,7 @@ int main(int argc, char *argv[])
             printf("  %s--show-cipher-ids%s    Show cipher ids\n", COL_GREEN, RESET);
             printf("  %s--iana-names%s         Use IANA/RFC cipher names rather than OpenSSL ones\n", COL_GREEN, RESET);
             printf("  %s--show-times%s         Show handshake times in milliseconds\n", COL_GREEN, RESET);
+            printf("  %s--cipher-recommendations%s  Recommend cipher suites by forward secrecy and performance, with a diff and reasons\n", COL_GREEN, RESET);
             printf("\n");
             printf("  %s--no-cipher-details%s  Disable EC curve names and EDH/RSA key lengths output\n", COL_GREEN, RESET);
             printf("  %s--no-ciphersuites%s    Do not check for supported ciphersuites\n", COL_GREEN, RESET);

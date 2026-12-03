@@ -81,6 +81,13 @@ Show the time taken for each handshake in milliseconds. Note that only a single 
 
 You might want to also use \-\-no\-cipher\-details to make the output a bit clearer.
 .TP
+.B \-\-cipher\-recommendations
+Rank supported cipher suites by forward secrecy and performance, mark each as
+keep or remove, show the difference between the server's preference order and
+the recommended order, and print a specific reason for every suite that is not
+recommended. This also emits a <cipher-recommendations> section in XML output.
+The option is disabled by default, so existing output is unchanged.
+.TP
 .B \-\-ssl2
 .br
 Only check if SSLv2 is enabled

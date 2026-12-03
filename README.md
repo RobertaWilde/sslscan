@@ -46,6 +46,7 @@ Key changes are as follows:
 * Display IANA/RFC cipher names `--iana-names`
 * Display the full certifiate chain `--show-certificates`
 * Added option to scan groups on all supported protocols `--all-groups`.
+* Added opt-in cipher suite recommendations and server-preference diffs with `--cipher-recommendations`.
 
 # Compiling
 
@@ -134,6 +135,31 @@ The `bits` column in the cipher suite output reports the cipher's effective secu
 This is most notable in `3DES` ciphers (which are listed as 112 bits of effective strength due to the parity bits in the keys and meet-in-the-middle attacks), and in `CCM8` ciphers (which are listed as 64 bits of effective strength due to the short authentication tag, as discussed in the [upstream OpenSSL pull request](https://github.com/openssl/openssl/pull/16652)).
 
 The same value is written to the `bits` attribute of each `<cipher>` in XML output, and the `<strength>` attribute is a broader consideration of the cipher strength, aligned to the colour in the sslscan output.
+
+## Cipher Suite Recommendations
+
+Use `--cipher-recommendations` to turn the supported cipher list into an ordered
+keep/remove decision. The option is off by default, so existing terminal and XML
+output is unchanged unless it is requested.
+
+The recommendation policy prioritises:
+
+1. Forward secrecy: ephemeral ECDHE first, then DHE as a fallback.
+2. Authenticated encryption: AES-GCM and ChaCha20-Poly1305.
+3. Performance: 128-bit AES-GCM before larger or niche cipher families.
+
+Suites without forward secrecy, CBC/non-AEAD suites, NULL/anonymous/export
+suites, RC4, MD5, DES/3DES, short CCM tags, and weak DHE groups (below 2048
+bits) are marked `REMOVE`. Every rejected suite includes a concrete reason.
+The terminal report also shows the server's observed preference order and
+whether it differs from the recommended order. XML consumers get the same data
+under `<cipher-recommendations>`, with a suite `verdict` of `recommended` or
+`not-recommended`, plus `action`, `priority`, `server-order`,
+`server-preferred`, `reason`, and `<diff>` attributes.
+
+For a three-server acceptance test, build sslscan and run:
+
+    python3 docker_test/test_cipher_recommendations.py
 
 # Original (ioerror) README
 This is a fork of sslscan.c to better support STARTTLS.

@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid65644",
+  "B": "/home/dev/feedback/uid65644",
+  "sha": "554992887952fe1b4d57a2eec068f7afecfbdfc6",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "rbsec",
+    "repo": "sslscan",
+    "sha": "554992887952fe1b4d57a2eec068f7afecfbdfc6"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "sslscan",
+    "cloneUrl": "https://github.com/RobertaWilde/sslscan.git"
+  },
+  "at": "2026-12-03T00:06:41.446Z"
+}

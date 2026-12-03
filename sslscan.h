@@ -142,6 +142,22 @@ struct sslCipher
     struct sslCipher *next;
 };
 
+struct cipherObservation
+{
+    char name[128];
+    char sslversion[16];
+    uint32_t id;
+    int bits;
+    int serverOrder;
+    int preferred;
+    int recommended;
+    int recommendationScore;
+    char group[64];
+    int groupBits;
+    char reason[512];
+    struct cipherObservation *next;
+};
+
 struct sslCheckOptions
 {
     // Program Options...
@@ -157,6 +173,7 @@ struct sslCheckOptions
     int showClientCiphers;
     int showCipherIds;
     int showTimes;
+    int showCipherRecommendations;
     int ciphersuites;
     int reneg;
     int fallback;
@@ -201,6 +218,7 @@ struct sslCheckOptions
     // SSL Variables...
     SSL_CTX *ctx;
     struct sslCipher *ciphers;
+    struct cipherObservation *cipherObservations;
     char *clientCertsFile;
     char *privateKeyFile;
     char *privateKeyPassword;
@@ -365,6 +383,9 @@ int testMissingCiphers(struct sslCheckOptions *options, unsigned int version);
 int testProtocolCiphers(struct sslCheckOptions *, const SSL_METHOD *);
 int testConnection(struct sslCheckOptions *);
 int testHost(struct sslCheckOptions *);
+void addCipherObservation(struct sslCheckOptions *, const char *, uint32_t, const char *, int, int, SSL *);
+void clearCipherObservations(struct sslCheckOptions *);
+void outputCipherRecommendations(struct sslCheckOptions *);
 int loadCerts(struct sslCheckOptions *);
 int checkCertificateProtocols(struct sslCheckOptions *, const SSL_METHOD *);
 int checkCertificate(struct sslCheckOptions *, const SSL_METHOD *);
